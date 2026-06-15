@@ -1,3 +1,4 @@
+Source:https://deepwiki.com/kollarsandor/JLM
 ---
 
 # 1. JAIDE v40 Áttekintés
@@ -1164,4 +1165,593 @@ Az LPU viselkedését a `FractalDimensionConfig` szabályozza, amely definiálja
 *   `coherence_threshold`: Minimálisan szükséges jelstabilitás a végrehajtáshoz.
 
 ### FractalTile implementáció
-Egy `FractalTile`
+Egy `FractalTile`egy `FractalTile` az LPU számítási erőforrásainak térbeli partícióját reprezentálja. Minden csempe tartalmaz:
+1. **Gyermekek**: Négyfás struktúra (`[]?*FractalTile`), amelyet a `subdivide()` hoz létre.
+2. **Számítási egységek**: A csempéhez rendelt `ComputeUnit` struktúrák halmaza. Az egységek száma a csempe szintje alapján van meghatározva: `1 << level`.
+3. **Összefonódási leképezés**: Egy hash-leképezés, amely SSRG csomóponthash-eket súlyokhoz társít.
+
+### Végrehajtási logika: Fixpontos koherencia
+Az LPU a `executeFixedPoint` segítségével végez számítást. Ez a művelet a bemeneti értékeket a csempe `coherence` tényezője alapján skálázza, amely 0.9-del csökken az alosztás minden szintjén.
+
+## Terheléselosztás és erőforrás-leképezés
+
+A ritka gráfstruktúrák leképezésekor a számítási hotspotok megelőzésére a `FractalTile` egy `balanceLoad` függvényt valósít meg.
+
+1. **Munkaelosztás**: Amikor egy csomópontot a `mapSSRGNode` segítségével képeznek le, a célzott `ComputeUnit` a `node_hash % compute_units.len` segítségével kerül kiválasztásra.
+2. **Telítési korlátozás**: A `balanceLoad` függvény kiszámítja az összes egység átlagos `pending_ops` értékét.
+3. **Vágás**: Ha egy egység meghaladja a `load_balance_factor`-t (alapértelmezés: 2.0x az átlag), a `pending_ops` értéke csonkításra kerül a hardver leállásának megelőzéséhez.
+
+### ComputeUnit struktúra
+A `ComputeUnit` a hardveres végrehajtás levélszintű absztrakciója:
+- `id`: Helyi azonosító a csempén belül.
+- `base_addr`: A fizikai/virtuális memória eltolása az egység munkaterületéhez.
+- `pending_ops`: Atomi-szerű számláló az egységhez rendelt feladatokhoz.
+
+---
+
+# 6.3 RTL/FPGA szintézis (Clash)
+
+Ez a szakasz részletezi a JAIDE rendszer hardverleíró komponenseit, amelyek **Clash** segítségével vannak implementálva — egy Haskell-alapú funkcionális hardverleíró nyelv. Ezek a komponensek hardveres gyorsítást biztosítanak a memóriakezelés, a szekvencia-visszakeresés és a rangsorolás kritikus szűk keresztmetszeteihez.
+
+A szintézisre kész modulok három elsődleges területre összpontosítanak:
+1. **Memória-arbitráció**: Több kliens hozzáférésének kezelése megosztott erőforrásokhoz.
+2. **RankerCore**: FPGA-optimalizált pontozási és rangsorolási logika.
+3. **SSISearch**: Hardveresen gyorsított keresés a Structured Sequence Index-ben (SSI).
+
+## Memóriakezelés: MemoryArbiter
+
+A `MemoryArbiter` 4 kliens hozzáférését kezeli egyetlen memória-interfészhez round-robin ütemezési stratégiával. Mealy-gépként van implementálva, amely `ArbIdle` és `ArbServing` állapotok között vált.
+
+### Arbitrátor állapotgép
+Az arbitrátor `ArbIdle` állapotban marad, amíg kérést nem észlel a `findIndex isJust` segítségével. Hozzáférés megadásakor `ArbServing` állapotba vált a `ServiceCycles` (alapértelmezés: 4) által meghatározott rögzített ablakra.
+
+| Állapot | Átmeneti feltétel | Művelet |
+| :--- | :--- | :--- |
+| `ArbIdle` | A `reqs` tartalmaz `Just` értéket | Hozzáférés megadása az első elérhető indexnek, átmenet `ArbServing`-be. |
+| `ArbServing` | `cycles < ServiceCycles - 1` | Belső ciklusszámláló növelése. |
+| `ArbServing` | `cycles >= ServiceCycles - 1` | Visszatérés `ArbIdle`-be. |
+
+### Hardveres adatfolyam
+Az arbitrátor `unbundle`-t és `mealy`-t használ a jelek szinkron feldolgozásához. A válaszokat `ClientID4` alapján szűrik az adatintegritás biztosítása érdekében a kliensek között.
+
+## Rangsorolási logika: RankerCore
+
+A `RankerCore` a JAIDE rangsorolási folyamat szintetizálható implementációját biztosítja. `finalScore`-t számít egy `baseScore` és egy kiszámított `positionBias` kombinálásával.
+
+### Pontozási mechanizmus
+A mag reciprok pozíciótorzítást valósít meg a szekvenciában később megjelenő elemek büntetésére.
+
+$$FinalScore = BaseScore + \frac{PositionBiasScale}{SegmentPos + 1}$$
+
+- **`positionBiasScale`**: 1000-re van beállítva.
+- **`safeDiv`**: Megakadályozza a nullával való osztást a hardveres logikában.
+
+### Ranker állapotkövetés
+A `RankerState` nyomon követi a `lastQuery` hash-t. Ha az egymást követő kérések ugyanazt a hash-t osztják meg, a `stateCounter` (rang) növekszik; egyébként 1-re áll vissza.
+
+## Szekvencia-indexelés: SSISearch
+
+Az `SSISearch` modul hardveresen gyorsított bináris keresőfa (BST) bejárást valósít meg a Structured Sequence Index (SSI) számára. `HashKey64`-et keres egy `rootAddr`-tól kezdve.
+
+### Keresési állapotgép
+A keresőmotor 3 állapotú gépként van implementálva az aszinkron memória-lekérések kezelésére:
+1. **`Idle`**: `SearchRequest`-re vár.
+2. **`Fetching`**: Arra vár, hogy a memóriavezérlő visszaadjon egy `TreeNode`-ot.
+3. **`Comparing`**: A `nodeKey` kiértékelése a `searchKey`-vel szemben.
+
+### Korlátok és biztonság
+- **`MaxSearchDepthConfig`**: 64 szintre van rögzítve a végtelen ciklusok megelőzésére hibás gráfokban.
+- **`nullAddr`**: A 0 cím le van foglalva a leállításhoz.
+
+## Entitásleképezés: Kódtól hardverig
+
+| Rendszerkonceptus | Clash modul | Alapfüggvény / Típus |
+| :--- | :--- | :--- |
+| Memória-arbitráció | `MemoryArbiter` | `arbiterT` |
+| Szekvencia-rangsorolás | `RankerCore` | `rankerT` |
+| Hash-fa keresés | `SSISearch` | `ssiSearchT` |
+| Kérésformátum | `RankerCore` | `RankRequest` |
+| Indexcsomópont | `SSISearch` | `TreeNode` |
+
+---
+
+# 7. Elosztott tanítás
+
+A JAIDE elosztott tanítása nagy teljesítményű, többcsomópontos skálázásra van tervezve az **NCCL** (NVIDIA Collective Communications Library) GPU szinkronizáláshoz és a **Futhark** gyorsított kernel-végrehajtáshoz való kombinálásával. A rendszer adatpárhuzamos megközelítést alkalmaz, ahol a modellsúlyok több GPU-n szinkronizálódnak, amelyet egy robusztus koordinációs réteg támogat, amely kezeli az eszközök életciklusát és a kollektív műveleteket.
+
+### Rendszerarchitektúra
+
+Az elosztott infrastruktúra két elsődleges komponensre épül: a `DistributedTrainer`-re, amely kezeli a tanítási ciklusokat és a modell állapotát, és a `GPUCoordinator`-ra, amely kezeli az alacsony szintű CUDA/NCCL primitíveket.
+
+### 7.1 DistributedTrainer és GPUCoordinator
+
+A **DistributedTrainer** a többcsomópontos munkaterhelések központi vezénylője. Rang-alapú súlyinicializálást kezel annak biztosítására, hogy minden csomópont szinkronizált állapotból induljon, és kezeli az ellenőrzőpontok szerializálását egy specifikus mágikus fejléccel (`0x4A414944`). Támogatja mind a szabványos tanítást a `trainEpoch` segítségével, mind a hibrid kvantum-klasszikus útvonalakat a `trainEpochHybrid` segítségével, amely VQE (Variational Quantum Eigensolver) veszteségfüggvényeket integrál.
+
+A **GPUCoordinator** biztonságos Zig interfészt biztosít az NCCL-hez és a CUDA-hoz. Felelős:
+- **Eszközkezelésért**: A megfelelő GPU kiválasztásáért a csomópont rangja alapján.
+- **Kollektív műveletekért**: Az `allReduce`, `broadcast`, `allGather` és `reduceScatter` implementálásáért a gradiensek és súlyok szinkronizálásához.
+- **Szinkronizálásért**: CUDA streamek kezeléséért és korlátok implementálásáért annak biztosítására, hogy a csomópontok szinkronban maradjanak a kritikus fázisokban.
+
+### 7.2 Modal felhőtelepítés
+
+A JAIDE speciális telepítési folyamatot tartalmaz a **Modal** GPU felhőhöz, lehetővé téve a gyors skálázást NVIDIA B200 vagy H100 GPU-k klasztereire. A telepítési szkript automatizálja egy nagy teljesítményű környezet felépítését, amely tartalmazza:
+- **Futtatókörnyezet**: Egyéni Docker image CUDA 12.8.1 és Zig 0.14.1 verzióval.
+- **Perzisztencia**: Modal Volumes a tanítási adatkészletek (gyakran HuggingFace-ről letöltve) és a tartós modell-ellenőrzőpontok tárolásához.
+- **Végrehajtás**: A `jaide-distributed-futhark` bináris vezénylése a klaszteren.
+
+### Kollektív műveletek folyamata
+
+Egy tanítási lépés során az adatok a `GPUCoordinator` és az `NCCL` segítségével szinkronizálódnak a csomópontok között:
+1. A `DistributedTrainer` kiszámítja a gradienseket (Futhark).
+2. Meghívja a `GPUCoordinator.allReduce(gradients)`-t.
+3. A koordinátor meghívja az `ncclAllReduce()`-t.
+4. A szinkronizálás befejezése után az SFD optimalizáló frissítést hajt végre.
+5. A `barrier()` biztosítja a csomópontok szinkronizálását.
+
+---
+
+# 7.1 DistributedTrainer és GPUCoordinator
+
+A JAIDE v40 elosztott tanítási infrastruktúrája nagy teljesítményű, többGPU-s szinkronizációs réteget biztosít, amely az NVIDIA Collective Communications Library (NCCL) és a CUDA alapjaira épül. Kezeli az elosztott állapot életciklusát, a rang-alapú súlyinicializálástól a hibrid kvantum-klasszikus veszteségszámításig és a robusztus ellenőrzőpont-szerializálásig.
+
+## GPUCoordinator: Eszköz- és kollektív kezelés
+
+A `GPUCoordinator` a többGPU-s vezénylés alapvető komponense. Kezeli az eszközválasztást, a CUDA stream kezelést, és burkolókat biztosít az adatpárhuzamos tanításban használt NCCL kollektív műveletekhez.
+
+### Implementáció és életciklus
+A koordinátor inicializáláskor meghatározza a helyi eszközszámot és GPU-t rendel az aktuális folyamathoz a rangja alapján (`rank % local_device_count`). Dedikált `cuda_stream`-et hoz létre a nem blokkoló kollektív műveletekhez és `barrier_buffer`-t az eszközön a szinkronizációs primitívek implementálásához.
+
+### Kulcsfontosságú kollektív műveletek
+A `GPUCoordinator` több magas szintű metódust tesz elérhetővé, amelyek `nccl_bindings.zig` hívásokat burkolnak:
+
+| Függvény | NCCL leképezés | Cél |
+| :--- | :--- | :--- |
+| `allReduce` | `ncclAllReduce` | Gradiensek vagy veszteségek aggregálása az összes rang között. |
+| `broadcast` | `ncclBroadcast` | Súlyok szinkronizálása egy gyökér rangból (általában 0) az összes többire. |
+| `allGather` | `ncclAllGather` | Adatok gyűjtése az összes rangból egyetlen pufferbe minden rangon. |
+| `reduceScatter` | `ncclReduceScatter` | Adatok aggregálása és szegmensek szétszórása különböző rangokra. |
+| `barrier` | `ncclAllReduce` (összeg) | Globális szinkronizációs pont implementálása dummy puffer segítségével. |
+
+## DistributedTrainer: Tanítási logika és súlyszinkronizálás
+
+A `DistributedTrainer` (és Futhark-gyorsított változata, a `DistributedTrainerFuthark`) kezeli a magas szintű tanítási ciklust, a súlyinicializálást és az NSIR kvantum-relációs gráf integrálását a veszteségfüggvénybe.
+
+### Rang-alapú súlyinicializálás
+Annak biztosítására, hogy minden rang azonos modellparaméterekkel induljon adatpárhuzamos beállításban, a tréner broadcast-ot hajt végre a 0. rangból.
+1. Minden rang helyben inicializálja a súlyokat PRNG segítségével.
+2. A 0. rang az igazság forrása.
+3. A `GPUCoordinator.broadcast` meghívásra kerül, hogy felülírja a súlyokat az összes többi rangon a 0. rang értékeivel.
+
+### Hibrid kvantum-klasszikus veszteség (VQE integráció)
+A `trainEpochHybrid` függvény Variational Quantum Eigensolver (VQE) koncepciókat integrál. Klasszikus veszteséget számít (pl. keresztentrópia) és kiegészíti egy kvantumenergia-taggal, amelyet a `ReasoningOrchestrator`-ból nyernek.
+- **Klasszikus útvonal**: Szabványos előre irányuló menet az `RSFLayer`-en keresztül.
+- **Kvantum útvonal**: NSIR gráfenergia-minimalizálás az ESSO segítségével.
+- **Aggregálás**: A kombinált veszteség szinkronizálódik a csomópontok között az `allReduce` segítségével.
+
+### Ellenőrzőpont-szerializálás
+A JAIDE specifikus bináris formátumot használ a modell perzisztenciájához, amelyet a `0x4A414944` mágikus szám azonosít ("JAID" ASCII-ban).
+- **Struktúra**: Mágikus fejléc → Verzió → Modell dimenziók → Réteg súlyok → Optimalizáló állapot.
+- **Konzisztencia**: Általában csak a 0. rang ír ellenőrzőpontokat a tartós tárolóba a fájlrendszer-versengés elkerülése érdekében.
+
+## NCCL ID bootstrap /tmp-n keresztül
+
+Elosztott környezetekben az NCCL egy `ncclUniqueId`-t igényel, amelyet meg kell osztani az összes résztvevő rang között a kommunikátor inicializálásához. A JAIDE fájlrendszer-alapú bootstrap mechanizmust valósít meg:
+1. **0. rang**: Generálja az ID-t az `ncclGetUniqueId` segítségével és egy megosztott helyre írja (általában `/tmp/jaide.nccl.id`).
+2. **Többi rang**: Lekérdezi a fájlrendszert, amíg az ID fájl meg nem jelenik, beolvassa, és az `ncclCommInitRank` meghívásához használja.
+
+## Technikai összefoglaló táblázat
+
+| Komponens | Felelősség | Kulcsfájl |
+| :--- | :--- | :--- |
+| `GPUCoordinator` | CUDA/NCCL életciklus és kollektívák | `gpu_coordinator.zig` |
+| `DistributedTrainer` | Súlyszinkronizálás, hibrid veszteség, tanítási ciklus | `distributed_trainer.zig` |
+| `DistributedTrainerFuthark` | Futhark-optimalizált elosztott tanítás | `distributed_trainer_futhark.zig` |
+| `nccl_bindings` | Nyers FFI a CUDA és NCCL C API-khoz | `nccl_bindings.zig` |
+
+---
+
+# 7.2 Modal felhőtelepítés
+
+A JAIDE v40 elosztott tanítási infrastruktúrája a [Modal](https://modal.com) platformot használja kiszolgáló nélküli GPU vezényléshez. Ez a rendszer lehetővé teszi a nagy teljesítményű tanítást NVIDIA B200 klasztereken tartós virtuális gépek kezelése nélkül. A telepítési folyamat automatizálja a környezet kiépítését, az adatok betöltését HuggingFace-ről és a Futhark-gyorsított elosztott tréner végrehajtását.
+
+## Infrastruktúra specifikáció
+
+A telepítés csúcskategóriás Blackwell-osztályú hardvert használ a Reversible Scatter Flow (RSF) architektúra memória- és számítási igényeinek kielégítésére.
+
+| Komponens | Specifikáció |
+| :--- | :--- |
+| **GPU modell** | NVIDIA B200 (192GB VRAM) |
+| **GPU szám** | 8 csomópontonként |
+| **CPU erőforrások** | 64.0 kérés / 80.0 korlát |
+| **Rendszermemória** | 256 GB (262144 MB) |
+| **Ideiglenes lemez** | 3 TB (3145728 MB) |
+
+### Tartós kötetek
+A JAIDE két különálló Modal Volume-ot használ az adatok perzisztenciájához:
+1. **`jaide-training-data`**: `/data`-ra csatolva. Nyers adatkészleteket és feldolgozott JSONL fájlokat tárol.
+2. **`jaide-checkpoints`**: `/checkpoints`-ra csatolva. Modellsúlyokat (`.jaide40`), optimalizáló állapotokat és a gyorsítótárazott `jaide-distributed-futhark` binárist tárolja.
+
+## Környezet és image felépítés
+
+A tanítási környezet `modal.Image`-ként van definiálva, amely az `nvidia/cuda:12.8.1-devel-ubuntu24.04` alapján készül.
+
+### Szoftvercsomag
+- **CUDA Toolkit**: 12.8.1.
+- **Zig fordító**: 0.14.1 (telepítve `/usr/local/bin/zig`-be).
+- **NCCL**: `libnccl2` és `libnccl-dev` a többGPU-s kollektív műveletekhez.
+- **Python függőségek**: `datasets`, `huggingface_hub` és `zstandard` az adatfolyamat kezeléséhez.
+
+### Build gyorsítótárazási stratégia
+Az indítási késleltetés minimalizálásához a rendszer forrás-hash-alapú gyorsítótárazási stratégiát alkalmaz:
+1. SHA-256 hash kiszámítása az `src/` könyvtárból és a `build.zig`-ből.
+2. Ha a hash megegyezik az ellenőrzőpont kötetben lévő `build_version.txt`-tel, a gyorsítótárazott bináris kerül felhasználásra.
+3. Egyébként a szkript elindítja a `zig build distributed-futhark -Dgpu=true -Doptimize=ReleaseFast` parancsot.
+
+## Elosztott tanítás életciklusa
+
+### 1. Adatbetöltés
+A `download_finephrase_to_jsonl` függvény streameli a `HuggingFaceFW/finephrase` adatkészletet (FAQ konfiguráció). Szövegmezőket (pl. "text", "content") nyer ki és `train.jsonl` fájlba írja a tartós kötetbe.
+
+### 2. Feladattelepítés
+A `ModalGPUClient` telepítési kérést küld a Modal API-nak.
+
+### 3. Bináris végrehajtás: jaide-distributed-futhark
+A konténer indítása után végrehajtja a `jaide-distributed-futhark` binárist. A belépési pont a következőket végzi:
+- **Rang felfedezés**: Beolvassa a `WORLD_SIZE`-t és a `RANK`-ot a környezeti változókból.
+- **NCCL bootstrapping**: A 0. rang generál egy `ncclUniqueId`-t és megosztja egy fájlon keresztül a `/tmp/jaide_nccl_id`-n (szinkronizálva a `.ready` fájl mintával).
+- **Koordinátor inicializálás**: Inicializálja a `GPUCoordinator`-t a megosztott NCCL ID-vel.
+- **Tréner beállítás**: Példányosítja a `DistributedTrainerFuthark`-ot f16 pontossági kernelekkel.
+
+## Adatfolyam és kommunikáció
+
+A tanítás során az adatok a tartós kötetből a GPU VRAM-ba áramlanak, míg a gradiensek szinkronizálódnak a 8 GPU-s csomóponton az NCCL segítségével.
+
+### Tanítási lépés folyamata
+1. **Adatbetöltés**: Minden rang betölti az adatkészlet egy részét a `/data/dataset/train.jsonl`-ből.
+2. **Előre irányuló menet**: Az RSF rétegek feldolgozzák a tokeneket Futhark kernelekkel.
+3. **Gradiens szinkronizálás**: A `GPUCoordinator` kezeli az `allReduce` műveleteket NVLink-en keresztül.
+4. **Ellenőrzőpont mentés**: A 0. rang időszakosan menti a modell állapotát a `/checkpoints`-ba.
+
+### Modal API kliens implementáció
+
+| Függvény | Felelősség |
+| :--- | :--- |
+| `init` | Alapértelmezett GPU preferenciákat állít be `B300`-ra vagy `B200`-ra. |
+| `deployTrainingJob` | Szerializálja a feladatparamétereket és POST kérést küld a `/v1/functions/deploy`-ra. |
+| `getJobStatus` | Lekérdezi a Modal API-t egy `job_id` aktuális állapotáért. |
+| `sendRequest` | Kezeli a Bearer token hitelesítést és a HTTP fejléc kezelést. |
+
+---
+
+# 8. Inference Server API
+
+Az `InferenceServer` az elsődleges HTTP/1.1 interfész a JAIDE modellel való interakcióhoz éles környezetekben. Nagy teljesítményű, többszálú végrehajtási környezetet biztosít, amely a teljes neurális feldolgozási és következtetési folyamatot RESTful végpontok készletébe csomagolja.
+
+### Szerver életciklusa és konfigurációja
+A szerver az `InferenceServer.init` segítségével inicializálódik egy `ServerConfig` struktúra használatával. Ez a konfiguráció kezeli a kritikus működési paramétereket, mint a szálkészlet mérete, sebességkorlátok és kapcsolati időtúllépések.
+
+A szerver életciklusa szabványos mintát követ:
+1. **Inicializálás**: Erőforrások és belső állapot beállítása.
+2. **Modell betöltése**: Az `RSFLayer` súlyok, az `MGT` szókincs és az `SSI` indexek betöltése a `loadModel` segítségével.
+3. **Végrehajtás**: A `start()` meghívása a TCP kapcsolatok figyelésének megkezdéséhez a konfigurált hoston és porton.
+4. **Leállítás**: Az összes neurális komponens és szálkészlet tiszta felszabadítása.
+
+### Magas szintű kérésfolyam
+A szerver szálkészletet alkalmaz az egyidejű kapcsolatok kezelésére, egy csúszóablakos `RateLimiter`-rel a visszaélések megelőzésére. Minden következtetési kérés átmegy a teljes JAIDE stacken, a nyers szövegtől a következtetés-vezérelt token-generálásig.
+
+## REST API végpontok és kérés életciklusa
+Az `InferenceServer` szabványos REST interfészt tesz elérhetővé az állapotfigyeléshez és a szöveggeneráláshoz. A kérések `InferenceRequest` objektumokká kerülnek elemzésre, az eredmények `InferenceResponse` JSON-ként kerülnek visszaadásra.
+
+- **GET /v1/health**: Visszaadja a szerver állapotát és a modell metaadatait.
+- **POST /v1/inference**: Az elsődleges végpont a szöveggeneráláshoz, egyéni `max_tokens` és beágyazás-visszakeresés támogatásával.
+- **POST /v1/batch_inference**: Optimalizált végpont több prompt egyetlen vektorizált menetben való feldolgozásához.
+
+## Inference folyamat belseje
+A `handleInference` függvény vezényli a természetes nyelv strukturált következtetési térré való átalakítását. Ez a folyamat áthidalja a szakadékot a diszkrét tokenek és a kvantum-relációs gráfrendszer között.
+
+A folyamat egyedi az `EntangledStochasticSymmetryOptimizer` (ESSO) következtetés közbeni használatában a valós idejű hierarchikus következtetés elvégzéséhez, biztosítva, hogy a generált tokenek konzisztensek legyenek a globális gráfenergia-állapottal.
+
+---
+
+# 8.1 REST API végpontok és kérés életciklusa
+
+Az `InferenceServer` nagy teljesítményű HTTP/1.1 interfészt biztosít a JAIDE modellekkel való interakcióhoz. Kezeli egy következtetési kérés teljes életciklusát, a nyers hálózati bájtektől a token-generálásig és utófeldolgozásig, miközben biztonságot érvényesít sebességkorlátozással és párhuzamossági vezérlőkkel.
+
+## Szerver architektúra és életciklus
+
+A szerver `ServerConfig` struktúrával inicializálódik és az `InferenceServer` osztály kezeli. Szálkészlet-alapú párhuzamossági modellt alkalmaz több egyidejű kapcsolat kezelésére egy konfigurálható `max_connections` korláttal.
+
+### Kulcsfontosságú szinkronizációs primitívek
+- **`active_connections`**: Atomi számláló az egyidejű HTTP kérések nyomon követéséhez és korlátozásához.
+- **`inference_mutex`**: Egy `Thread.Mutex`, amely védi a modell belső állapotát (mint az `NSIR` gráf és a `TemporalGraph`) az előre irányuló menet során a versenyhelyzetek megelőzéséhez.
+- **`RateLimiter`**: Csúszóablakos implementáció, amely IP-cím alapján nyomon követi a kérések időbélyegeit.
+
+## REST API végpontok
+
+### 1. Állapotellenőrzés
+**Végpont:** `GET /v1/health`
+**Válasz:** `HealthResponse`
+
+Visszaadja a szerver aktuális állapotát, beleértve, hogy be van-e töltve modell és az aktuális memóriahasználatot.
+
+### 2. Egyedi következtetés
+**Végpont:** `POST /v1/inference`
+**Kérés törzse:** `InferenceRequest`
+
+| Mező | Típus | Leírás |
+| :--- | :--- | :--- |
+| `text` | `string` | A modell bemeneti promptja. |
+| `max_tokens` | `integer?` | Korlát a generált tokenekre (Max: 1 000 000). |
+| `return_embeddings` | `boolean` | Ha igaz, visszaadja a végső rejtett állapotvektort. |
+
+**Válasz törzse:** `InferenceResponse`
+Tartalmazza a `tokens`-t (azonosítók tömbje), a `text`-et (dekódolt karakterlánc) és a `processing_time_ms`-t.
+
+### 3. Kötegelt következtetés
+**Végpont:** `POST /v1/batch_inference`
+**Kérés törzse:** `InferenceRequest` tömb
+
+Több promptot dolgoz fel párhuzamosan a `ServerConfig`-ban definiált `batch_size`-ig.
+
+## Sebességkorlátozás és biztonság
+
+A szerver **Csúszóablakos Sebességkorlátozót** valósít meg. `StringHashMap`-et tart fenn `RequestLog` struktúrákból, a kérelmező IP-címével kulcsolva.
+
+### Implementációs részletek:
+- **Ablakméret**: 60 másodpercre rögzítve.
+- **Tárolás**: Az IP-címek megduplázódnak a `key_storage`-ba a memóriabiztonság biztosítása érdekében a szerver élettartama alatt.
+- **Tisztítás**: Minden alkalommal, amikor a `checkAndRecord` meghívódik egy IP-re, a szerver végigiterál az IP időbélyegein és eltávolítja azokat, amelyek kívül esnek az aktuális 60 másodperces ablakon.
+
+## Utófeldolgozás: `boostAboveMean`
+
+Miután a modell nyers logit pontszámokat állít elő a potenciális következő tokenekhez, a szerver alkalmazza a `boostAboveMean` utófeldolgozási lépést. Ez az algoritmus szűri a kimeneti eloszlást a generálás minőségének javítása érdekében.
+
+1. **Átlagszámítás**: Az átlagos pontszám kiszámítása a szókincsen.
+2. **Küszöbölés**: Az átlagnál szignifikánsan magasabb pontszámú tokenek azonosítása.
+3. **Erősítés**: Nemlineáris erősítés alkalmazása ezekre a "átlag feletti" jelöltekre a magas megbízhatóságú tokenek valószínűségének növelésére, miközben elnyomja a zajt az eloszlás hosszú farkából.
+
+Ez a logika integrálva van a `handleInference` végső szakaszába, mielőtt az `MGT` tokenizáló visszadekódolja a tokeneket UTF-8 karakterlánccá.
+
+---
+
+# 8.2 Inference folyamat belseje
+
+A JAIDE inference folyamat egy többlépéses folyamat, amely a természetes nyelvi bemenetet strukturált következtetéssé és azt követő token-generálássá alakítja. A szabványos transformer architektúráktól eltérően a JAIDE **Reversible Scatter Flow (RSF)** processzort alkalmaz, amelyet egy **Non-linear Self-Similar Information Retrieval (NSIR)** gráfrendszerrel párosít a hierarchikus következtetés elvégzéséhez az előre irányuló menet során.
+
+## 1. Kéréskezelés és tokenizálás
+
+### 1.1 MGT tokenizálás
+A bemeneti szöveg először a **Morpheme-Guided Tokenizer (MGT)** által kerül feldolgozásra. Az MGT morfológiai egységekre bontja a bemenetet (előtagok, gyökök, utótagok) az egyszerű bájt-pár kódolások helyett.
+- **Adatfolyam**: `[]const u8` (Szöveg) → `[]u32` (Token azonosítók).
+
+### 1.2 Tanult beágyazás
+A token azonosítók magas dimenziós vektorokra képeződnek le a `LearnedEmbedding` réteg segítségével. Ez előállítja a neurális processzor által használt kezdeti `Tensor` reprezentációt.
+
+### 1.3 RSF réteg előre irányuló menete
+A beágyazások `RSFLayer` blokkok sorozatán mennek keresztül. Ezek a blokkok affin csatolást és **OFTB (Orthogonal Fractal Transform Block)** keverést alkalmaznak a reprezentáció információveszteség nélküli transzformálásához, fenntartva az invertálhatóságot.
+
+## 2. NSIR gráf kódolás és következtetés
+
+Miután a neurális processzor latens reprezentációt generált, a folyamat "Neurális térből" "Relációs térbe" vált az **NSIR** rendszeren keresztül.
+
+### 2.1 Gráfleképezés és FractalLPU
+A latens tenzorok kódolódnak a `SelfSimilarRelationalGraph`-ba. Ezt a leképezést a `FractalLPU` gyorsítja, amely gráfcsomópontokat képez le hardveres számítási egységekre fraktális dimenziójuk alapján.
+
+### 2.2 ESSO hierarchikus következtetés
+A `ReasoningOrchestrator` kezeli a gráfállapot konvergenciáját három `ThoughtLevel` fázison keresztül: `local`, `global` és `meta`. Az **Entangled Stochastic Symmetry Optimizer (ESSO)**-t alkalmazza a gráf energiaállapotának minimalizálásához.
+
+### 2.3 Időbeli és kvantum nyomon követés
+A következtetés során a rendszer nyomon követi az állapotváltozásokat a `TemporalGraph` (verziókezelt csomópont/él állapotok) és a `QuantumState` (relációs kapcsolatok valószínűségi amplitúdói) segítségével.
+
+### Inference logika folyamata (Neurálisból Relációsba)
+
+| Szakasz | Komponens | Kódentitás | Fájlreferencia |
+| :--- | :--- | :--- | :--- |
+| **Bemenet** | MGT Tokenizáló | `MGT.tokenize` | `src/tokenizer/mgt.zig` |
+| **Neurális** | RSF Processzor | `RSFLayer.forward` | `src/processor/rsf.zig` |
+| **Leképezés** | Fractal LPU | `FractalLPU.map` | `src/hw/accel/fractal_lpu.zig` |
+| **Relációs** | NSIR Gráf | `SelfSimilarRelationalGraph` | `src/core_relational/nsir_core.zig` |
+| **Következtetés** | ESSO / Vezénylő | `ReasoningOrchestrator` | `src/core_relational/reasoning_orchestrator.zig` |
+
+## 3. Jelterjedés és token-generálás
+
+A következtetés konvergálása után a `SignalPropagationEngine` elosztja a végső aktivációs állapotokat vissza a hálózaton a kimeneti tokenek generálásához.
+
+### 3.1 Jelterjedés
+A `SignalPropagationEngine` frissíti a `SurpriseMemoryManager`-t a következtetési fázis során felfedezett új információk rögzítéséhez.
+
+### 3.2 Ranker és TopK generálás
+A `Ranker` feldolgozza a végső kimeneti eloszlást. `topKHeap`-et használ a legvalószínűbb következő tokenek kiválasztásához, amelyet a `ReasoningOrchestrator` által biztosított `modulation_factor` befolyásol.
+
+### 3.3 SSI tartalék visszakeresés
+Ha a neurális útvonal alacsony megbízhatóságú eredményeket produkál, a rendszer tartalék keresést hajt végre az **SSI (Structured Sequence Index)** segítségével. Ez egy 64-vödör hash-fa, amely hasonló korábbi szekvenciákat keres elő a generálás megalapozásához.
+
+## 4. Végrehajtási futtatókörnyezet (ZRuntime)
+
+A `ZRuntime` a relációs műveletek végrehajtási környezeteként szolgál. Nyomon követi a változók `ExecutionHistory`-ját, ahogy azok a következtetési folyamat által transzformálódnak.
+
+- **Műveletkövetés**: `ExecutionAction`
+- **Változókezelés**: `ZVariable`
+- **Előzmény**: `ExecutionHistoryEntry`
+
+A következtetés minden lépése (pl. `entangle_variables`, `fractal_transform`) nanoszekundumos időbélyeggel és eredményértékkel kerül rögzítésre, lehetővé téve az auditálhatóságot és a visszafordítható logika hibakeresését.
+
+---
+
+# 9. Biztonság, ellenőrzés és adatvédelem
+
+A JAIDE többrétegű biztonsági architektúrát valósít meg, amelyet a modell következtetés integritásának, a tanítási adatok bizalmasságának és a rendszerműveletek formális helyességének biztosítására terveztek. Az architektúra Zero-Knowledge (ZK) bizonyítékokat kombinál az ellenőrizhető számításhoz, homomorf titkosítást az adatvédelmet megőrző elosztott tanításhoz, és formális biztonsági modelleket az információáramlás szabályozásához a `SelfSimilarRelationalGraph`-on belül.
+
+## Többrétegű biztonsági architektúra
+
+A biztonsági rendszert a `VerifiedInferenceEngine` vezényli, amely több speciális kriptográfiai és formális ellenőrzési alrendszert integrál.
+
+Ellenőrizhető következtetési folyamat:
+1. **Bemenet elkötelezettsége**: A bemenetek hashelve vannak a `CommitmentScheme` segítségével.
+2. **Ellenőrzött végrehajtás**: A következtetés klasszikusan vagy a `ZKInferenceProver` segítségével kerül végrehajtásra.
+3. **Adatvédelem megőrzése**: Differenciális adatvédelmi zaj kerül hozzáadásra a `DifferentialPrivacy` segítségével.
+4. **Formális érvényesítés**: A gráfállapot-átmenetek ellenőrzésre kerülnek Bell-LaPadula és Biba korlátokkal szemben.
+
+## ZK-SNARK ellenőrzött következtetés
+A `VerifiedInferenceEngine` mechanizmust biztosít annak bizonyítására, hogy egy specifikus modellkimenet egy specifikus modellarchitektúra és súlykészlet által lett generálva, anélkül, hogy magát a súlykészletet felfedné.
+
+- **Bizonyítékgenerálás**: `CircomProver`-t használ az `inference_trace.circom` áramkörök fordításához és `Groth16Proof` csomagok generálásához.
+- **Tanú skálázás**: Az `InferenceWitness` fixpontos skálázást kezel a lebegőpontos neurális súlyok ZK áramkörökkel kompatibilis mezőelemekké való konvertálásához.
+- **Ellenőrzés**: A `BatchVerifier` és a `ProofAggregator` lehetővé teszi több következtetési lépés hatékony érvényesítését Merkle-fa-alapú elkötelezettsége segítségével.
+
+## Formális biztonsági bizonyítékok és adatkészlet adatvédelem
+A JAIDE szigorú információáramlás-vezérlést érvényesít a relációs gráfon belül klasszikus biztonsági modellek segítségével.
+
+- **Bell-LaPadula (Bizalmasság)**: Megakadályozza a "felfelé olvasást" és a "lefelé írást" a különböző `SecurityLevel` hozzárendelésű csomópontok között.
+- **Biba (Integritás)**: Megakadályozza a "lefelé olvasást" és a "felfelé írást" annak biztosítására, hogy a magas integritású rendszerkomponensek (pl. `INTEGRITY_LEVEL_KERNEL`) ne legyenek megronthatók nem megbízható adatok által.
+- **Homomorf titkosítás**: A `HomomorphicEncryption` modul Paillier titkosítást alkalmaz az elosztott tanítás lehetővé tételéhez obfuszkált adatkészleteken, biztosítva, hogy a nyers adatok privátok maradjanak még a súlyfrissítések során is.
+
+## Biztonsági adatfolyam
+
+Egy kérés a következő biztonsági rétegeken halad át, a kezdeti elkötelezettsége-től a végső ellenőrzött kimenetig:
+1. Felhasználói kérés beküldése.
+2. Bemeneti elkötelezettsége generálása (Blake3).
+3. Tanú generálása (`InferenceWitness`).
+4. Bizonyíték generálása (`Groth16Proof`).
+5. Folyamat érvényesítése (Bell-LaPadula).
+6. Differenciális adatvédelem alkalmazása.
+7. `VerifiedResponse` + `ZKProofBundle` visszaadása.
+
+### Biztonsági primitívek
+
+| Primitív | Implementáció | Cél |
+| :--- | :--- | :--- |
+| **Hashelés** | `Sha256`, `Blake3` | Integritásellenőrzések és elkötelezettsége |
+| **Egyenlőség** | `timingSafeEql` | Állandó idejű összehasonlítás az oldalsó csatornás támadások megelőzésére |
+| **Hozzáférés-vezérlés** | Bitmaszk (READ/WRITE/EXEC) | Finomgranulált jogosultságkezelés |
+| **Szintek** | 0 (Nyilvános) - 4 (Szigorúan titkos) | Rács-alapú biztonsági szintek |
+
+---
+
+# 9.1 ZK-SNARK ellenőrzött következtetés
+
+A JAIDE ZK-SNARK Ellenőrzött Következtetési rendszere kriptográfiai folyamatot biztosít a modell végrehajtásának helyességének bizonyítására anélkül, hogy felfedné a mögöttes modellsúlyokat vagy bemeneti adatokat. Ez a `VerifiedInferenceEngine` segítségével valósul meg, amely vezényli a Groth16 bizonyítékok generálását Circom és SnarkJS segítségével, kezeli a fixpontos skálázást a neurális műveletekhez, és adatvédelmi funkciókat valósít meg, mint a Differenciális Adatvédelem és a Biztonságos Aggregálás.
+
+### VerifiedInferenceEngine architektúra
+
+A `VerifiedInferenceEngine` a ZK folyamat központi koordinátora. Kezeli a bizonyítékok életciklusát, a súlyinicializálástól a `ZKProofBundle` generálásáig.
+
+- **Inicializálás**: A motor inicializálható ZK támogatással vagy anélkül az `init`, `initWithZKProofs` vagy `initWithSeed` segítségével.
+- **Súlykezelés**: Kezeli a modellsúlyokat (kifejezetten RSF rétegekhez) a `layer_weights_s`-ben és a `layer_weights_t`-ben. A súlyok PRNG segítségével inicializálódnak, a beágyazási dimenzióval skálázva.
+- **Elkötelezettsége séma**: `CommitmentScheme`-t (általában Blake3 vagy SHA-256) használ a bemenetek és kimenetek ujjlenyomatainak létrehozásához.
+
+### ZK bizonyíték folyamat
+
+A folyamat a **Groth16** bizonyítási rendszert alkalmazza a `CircomProver` segítségével.
+
+#### 1. Tanú generálás és skálázás
+A neurális hálózatok lebegőpontos számokkal működnek, de a ZK áramkörök véges mezőkön. A rendszer fixpontos skálázást alkalmaz, amelyet a `FIXED_POINT_SCALE()` (1 000 000) definiál.
+- **InferenceWitness**: Egy struktúra, amely tartalmazza a bemeneteket, kimeneteket és közbenső állapotokat (aktivációkat) egész számokra skálázva.
+- **Szerializálás**: A tanúk JSON-ra szerializálódnak a `snarkjs` általi bizonyítékgeneráláshoz.
+
+#### 2. Circom áramkör: inference_trace.circom
+Az áramkör egy RSF (Reversible Scatter Flow) réteg logikáját valósítja meg:
+- **RSFLayerComputation**: Implementálja az affin csatolási mechanizmust, ahol a bemenet fele `s` és `t` súlyokkal transzformálódik.
+- **Aktivációs függvények**: Taylor-sor közelítésekkel közelítve (Lineáris, Másodfokú és Harmadfokú együtthatók) az aritmetikai áramkörrel való kompatibilitás fenntartásához.
+- **Poseidon hashelés**: Hatékony áramkörön belüli elkötelezettsége-hez használják a `PoseidonChain` segítségével.
+
+#### 3. Bizonyítékgenerálás és aggregálás
+- **ZKProofBundle**: Magában foglalja a `Groth16Proof`-ot (pi_a, pi_b, pi_c), a `PublicSignals`-t és egy ellenőrzési állapotot.
+- **BatchVerifier**: Lehetővé teszi több bizonyíték egyidejű ellenőrzését az overhead csökkentéséhez.
+- **ProofAggregator**: Merkle-fa struktúrát használ az egyedi következtetési bizonyítékok egyetlen gyökér bizonyítékba való aggregálásához.
+
+### Adatvédelmi és biztonsági komponensek
+
+| Komponens | Funkcionalitás | Implementációs részlet |
+| :--- | :--- | :--- |
+| **CommitmentScheme** | Adatintegritás | Blake3 és SHA-256 támogatása a bemenetek/kimenetek elkötelezettsége-hez. |
+| **RangeProof** | Értékérvényesítés | Biztosítja, hogy a bemenetek egy specifikus bittartományon belül essenek az érték felfedése nélkül. |
+| **MembershipProof** | Halmazba tartozás | Merkle-fákat használ annak bizonyítására, hogy egy érték létezik egy halmazban. |
+| **DifferentialPrivacy** | Zajinjektálás | Laplace és Gauss zajt valósít meg a `DifferentialPrivacy` struktúrán keresztül. |
+| **SecureAggregation** | Többfeles adatvédelem | Több résztvevő eredményeit aggregálja a `SecureAggregation` segítségével. |
+
+#### Kulcsfontosságú függvények és metódusok
+- **CircomProver.compileCircuit()**: Gyermekfolyamatot indít a `circom` fordító futtatásához.
+- **CircomProver.generateProof()**: Végrehajtja az `snarkjs groth16 prove` parancsot.
+- **VerifiedInferenceEngine.verifyBatch()**: Végigiterál a `stored_commitments`-en és ellenőrzi a kapcsolódó bizonyítékokat.
+- **DifferentialPrivacy.applyGaussianNoise()**: Zajt ad egy tenzorhoz az `epsilon` és `delta` paraméterek alapján.
+
+---
+
+# 9.2 Formális biztonsági bizonyítékok és adatkészlet adatvédelem
+
+Ez a szakasz részletezi a JAIDE-ba integrált formális ellenőrzési mechanizmusokat és adatvédelmet megőrző technológiákat. A rendszer klasszikus biztonsági modelleket (Bell-LaPadula és Biba) alkalmaz az információáramlás szabályozásához, típuselmélet alapokat használ a számítási helyesség biztosítására, és Paillier Homomorf Titkosítást valósít meg az elosztott tanítás lehetővé tételéhez obfuszkált adatkészleteken.
+
+## Formális biztonsági modellek
+
+A JAIDE a **Bell-LaPadula** modellt valósítja meg a bizalmassághoz és a **Biba** modellt az integritáshoz. Ezeket egy egységes biztonsági rács érvényesíti, amelyet a `security_proofs.zig`-ben definiálnak.
+
+### Biztonsági és integritási szintek
+
+| Modell | Szinttípus | Értékek (Alacsónytól Magasig) |
+| :--- | :--- | :--- |
+| **Bell-LaPadula** | `SecurityLevel` | `PUBLIC`, `INTERNAL`, `CONFIDENTIAL`, `SECRET`, `TOP_SECRET` |
+| **Biba** | `IntegrityLevel` | `UNTRUSTED`, `USER`, `SYSTEM`, `KERNEL` |
+
+### Formális érvényesítési szabályok
+A `SecurityChecker` struktúra két elsődleges tulajdonsággal érvényesíti a műveleteket ezekkel a modellekkel szemben:
+1. **Egyszerű biztonsági tulajdonság (Nem olvas felfelé):** Egy adott biztonsági szintű alany nem olvashat magasabb biztonsági szintű objektumot.
+2. **Csillag tulajdonság (Nem ír lefelé):** Egy adott biztonsági szintű alany nem írhat alacsonyabb biztonsági szintű objektumba.
+
+## Adatkészlet obfuszkáció és homomorf titkosítás
+
+Az adatvédelmet megőrző elosztott tanítás támogatásához a JAIDE **Paillier Homomorf Titkosítást** alkalmaz. Ez lehetővé teszi a `DistributedTrainer` számára, hogy összeadásokat végezzen titkosított súlyokon és gradienseken a mögöttes adatok visszafejtése nélkül.
+
+### Paillier implementáció
+A `PaillierKeyPair` biztosítja a matematikai alapot, 128 bites prímeket generálva egy 256 bites $n$ modulusz és annak $n^2$ négyzete felépítéséhez.
+
+A `HomomorphicEncryption` kulcsfüggvényei:
+- `encrypt(m)`: Kiszámítja $c = g^m \cdot r^n \pmod{n^2}$-t.
+- `addEncrypted(c1, c2)`: Kiszámítja $c_{sum} = c_1 \cdot c_2 \pmod{n^2}$-t, amely $m_1 + m_2$-re dekódol.
+- `multiplyConstant(c, k)`: Kiszámítja $c_{prod} = c^k \pmod{n^2}$-t, amely $m \cdot k$-ra dekódol.
+
+## Típuselmélet és biztonsági alapok
+
+### Típuselmélet alapok
+A `type_theory.zig` konstruktív típusrendszert valósít meg, beleértve a függő függvényeket (Pi típusok) és a függő párokat (Sigma típusok). Ez lehetővé teszi a JAIDE számára, hogy összetett invariánsokat típusokként reprezentáljon, ahol egy érvényes program ezen invariánsok bizonyítéka.
+
+- **TypeKind**: Primitíveket definiál, mint a `QUANTUM_TYPE`, `IDENTITY` és `DEPENDENT_FUNCTION`.
+- **Unifikáció**: A rendszer típusunifikációt végez annak biztosítására, hogy a `SelfSimilarRelationalGraph` csomópontjai közötti adatfolyamok megfeleljenek a várt sémáknak.
+
+### Biztonsági korlátok
+A `safety.zig` modul biztosítja a futásidejű korlátokat, amelyek megakadályozzák a közönséges kihasználási vektorokat, mint az egész szám túlcsordulások vagy mutató-igazítási hibák a biztonsági bizonyíték kiértékelése során.
+
+- **`safeIntCast`**: Érvényesíti az előjelet és a bitszélességet a castolás előtt, visszaadva a `SafetyError.IntegerOverflow`-t vagy `Underflow`-t.
+- **`safePtrCast`**: Biztosítja, hogy a mutatók nem nullák és helyesen igazítottak a célzott típushoz.
+- **`SecureRng`**: Kettős forrású véletlenszám-generátor, amely kombinálja a `std.crypto.random`-ot egy tartalék lineáris kongruenciális generátorral a magas entrópiájú obfuszkációs igényekhez.
+
+---
+
+# 10. Tesztelés és benchmarking
+
+A JAIDE kódbázis átfogó teljesítmény-benchmark és stresszteszt csomagot tartalmaz, amelyet az alapvető komponensek hatékonyságának és stabilitásának érvényesítésére terveztek, beleértve a Tenzorkönyvtárat, a Reversible Scatter Flow (RSF) processzort és a Stochastic Fisher Diagonal (SFD) optimalizálót. Ezeket az eszközöket teljesítmény-regressziók észlelésére, a visszafordítható rétegek matematikai invertálhatóságának ellenőrzésére és a referenciaszámlálási mechanizmusok szálbiztonságának biztosítására használják.
+
+### Tenzorműveleti benchmarkok
+
+A tenzor benchmarking infrastruktúra az alapvető elemenkénti műveletek és mátrixszorzások átviteli sebességét és késleltetését értékeli.
+
+#### Mátrixszorzás
+A `bench_matmul.zig` segédprogram méri a gyorsítótár-barát i-p-j mátrixszorzás implementáció teljesítményét különböző négyzetes mátrixméretekre. Az eredményeket GFLOPS-ban (Giga-Lebegőpontos Műveletek Másodpercenként) jelenti a hardverkihasználtság értékeléséhez.
+
+| Méret | Metrika | Leírás |
+| :--- | :--- | :--- |
+| 128x128 | ms/iter | Késleltetés kis kötegfeldolgozáshoz. |
+| 256x256 | ms/iter | Közbülső gyorsítótár teljesítmény. |
+| 512x512 | GFLOPS | Átviteli sebesség szabványos rétegdimenziókhoz. |
+| 1024x1024 | GFLOPS | Csúcs átviteli sebesség nagy méretű műveletekhez. |
+
+#### Elemenkénti műveletek
+A `bench_tensor_ops.zig` segédprogram a folytonos gyors útvonalat célozza az olyan műveletekhez, mint a `fill`, `add` és `mul`. Hatékony memória-sávszélességet számít GB/s-ban annak biztosítására, hogy a SIMD-optimalizált ciklusok telítik a memóriabuszt.
+
+### RSF átviteli sebesség és invertálhatóság
+
+Az RSF benchmark (`bench_rsf.zig`) kritikus a Reversible Scatter Flow paradigma teljesítményének érvényesítéséhez. Méri az előre és visszafelé irányuló menetek késleltetését.
+
+Kulcsfontosságú teljesítménymutatók:
+- **Átviteli sebesség**: Elemek/mp-ben mérve a konfigurált rétegszám és kötegméret alapján.
+- **Visszafelé/Előre arány**: Az RSF rétegek O(1) memória visszaterjesztésre vannak tervezve; ez az arány figyeli az inverz menet overhead-jét az előre irányuló menethez képest
