@@ -1754,4 +1754,114 @@ Az RSF benchmark (`bench_rsf.zig`) kritikus a Reversible Scatter Flow paradigma 
 
 Kulcsfontosságú teljesítménymutatók:
 - **Átviteli sebesség**: Elemek/mp-ben mérve a konfigurált rétegszám és kötegméret alapján.
-- **Visszafelé/Előre arány**: Az RSF rétegek O(1) memória visszaterjesztésre vannak tervezve; ez az arány figyeli az inverz menet overhead-jét az előre irányuló menethez képest
+- **Visszafelé/Előre arány**: Az RSF rétegek O(1) memória visszaterjesztésre vannak tervezve; ez az arány figyeli az inverz menet overhead-jét az előre irányuló menethez képestaz előre irányuló menethez képest.
+*   **Numerikus helyesség**: Minden benchmark futtatás a `verifyInvertible` hívásával zárul, amely ellenőrzi, hogy `forward(inverse(x)) == x` teljesül-e egy meghatározott tolerancián belül.
+
+### SFD optimalizáló benchmarkok
+
+A `bench_sfd.zig` segédprogram a Stochastic Fisher Diagonal optimalizáló speciális komponenseinek számítási overhead-jét értékeli: az FP4 kvantálást és a Spektrális Normalizálást.
+
+1.  **FP4 kvantálás**: Méri a `quantizeFP4` logika átviteli sebességét. Ez elengedhetetlen a vegyes pontosságú tanítási útvonalak sebességének értékeléséhez.
+2.  **Spektrális Normalizáló**: Összehasonlítja a „Teljes" és a „Ritka" power iteration teljesítményét. Ez lehetővé teszi a fejlesztők számára a `POWER_ITERS` konstansok hangolását a `SpectralNormalizer`-ben a matematikai stabilitás és a tanítási sebesség egyensúlyozásához.
+
+### Tenzor referenciaszámlálás stresszteszt
+
+A CoW (Copy-on-Write) és a referenciaszámlálási rendszer stabilitásának biztosítása érdekében többszálú környezetben a `stress_tensor_refcount.zig` nagy párhuzamossági műveleteket hajt végre megosztott `Tensor` objektumokon.
+
+A teszt több szálat indít, amelyek egyidejűleg hívják a `retain()` és `release()` függvényeket egy tenzorkészleten. Atomi műveleteket használ annak ellenőrzésére, hogy minden tenzor végső referenciaszáma pontosan 1-re (a kezdeti tulajdonosra) tér vissza, miután az összes szál csatlakozott.
+
+### Benchmarkok futtatása
+
+A benchmarkok általában a Zig build rendszeren keresztül vagy az eredményül kapott tesztbinárisok futtatásával hajthatók végre.
+
+| Benchmark | Parancs / Fájl | Fókusz |
+| :--- | :--- | :--- |
+| Mátrixszorzás | `src/tests/bench_matmul.zig` | CPU/SIMD MatMul hatékonyság. |
+| RSF teljesítmény | `src/tests/bench_rsf.zig` | Előre/visszafelé elem-átviteli sebesség. |
+| SFD komponensek | `src/tests/bench_sfd.zig` | Kvantálás és Spektrális Norma késleltetés. |
+| Tenzorműveletek | `src/tests/bench_tensor_ops.zig` | Memória-sávszélesség elemenkénti műveletekhez. |
+| Refcount stressz | `src/tests/stress_tensor_refcount.zig` | Atomi szálbiztonság és memóriaszivárgás. |
+
+Minden benchmark fájl `GeneralPurposeAllocator`-t használ engedélyezett szivárgásdetektálással. Ha egy benchmark befejeződik, de memóriaszivárgást észlel, `RESULT: FAIL` kimenetet produkál.
+
+---
+
+# 11. Szószedet
+
+Ez a szószedet meghatározza a JAIDE (v40) kódbázisra jellemző technikai terminológiát, matematikai primitíveket és szakterület-specifikus fogalmakat. A JAIDE a **Reversible Scatter Flow (RSF)** paradigmára épül, amely a hagyományos Transformer-alapú önfigyelmet bijektív csatolórétegekkel és kvantum-relációs gráf-alapú következtetéssel váltja fel.
+
+---
+
+## 1. Alapvető primitívek és RSF architektúra
+
+### RSF (Reversible Scatter Flow)
+A JAIDE alapvető architektúrális paradigmája. A nem invertálható önfigyelmet alkalmazó Transformerekkel ellentétben az RSF bijektív affin csatolórétegeket használ. Ez lehetővé teszi a hálózat matematikai megfordítását, $O(1)$ memóriakomplexitást biztosítva a visszaterjesztés során, mivel az aktivációk menet közben rekonstruálhatók a kimenetekből.
+
+### LayerCore
+A JAIDE egyetlen számítási primitívje. Minden RSF réteg pontosan egy `LayerCore` struktúrából áll, amely négy tanulható tenzort tartalmaz: `s_weight`, `t_weight`, `s_bias` és `t_bias`. Nem tartalmaz figyelemfejeket, MLP blokkokat vagy normalizálási rétegeket.
+
+### Affin csatolás
+A `forwardInPlace`-ben használt mechanizmus. A bemenetet két félre osztja ($x_1, x_2$). Az egyik felet a másik skálázásának és fordításának kiszámítására használja:
+1.  $scale = \exp(\text{clip}(W_s \cdot x_2 + b_s))$
+2.  $y_1 = x_1 \odot scale$
+3.  $trans = W_t \cdot y_1 + b_t$
+4.  $y_2 = x_2 + trans$
+
+### OFTB (Orthogonal Fractal Transform Block)
+Paraméter nélküli Haar-wavelet-szerű pillangó-keverési blokk, amelyet az RSF rétegek között használnak a globális információáramlás biztosítására. Lean4-ben formálisan bizonyított, hogy invertálható.
+
+### Bijektivitás
+Olyan tulajdonság, ahol minden előre irányuló menetnek pontos algebrai inverze van. A JAIDE-ban ezt a csatolási architektúra garantálja, biztosítva, hogy a mély feldolgozás során ne következzen be információösszeomlás.
+
+---
+
+## 2. NSIR: Kvantum-relációs tudás
+
+### NSIR (Non-linear Self-Similar Information Retrieval)
+A JAIDE gráf-alapú „következtetési" motorja. A tudást `SelfSimilarRelationalGraph`-ként reprezentálja, ahol a csomópontok kvantumállapotokat (`Qubit`) tartalmaznak, az élek pedig relációs „minőségeket" képviselnek.
+
+### ESSO (Entangled Stochastic Symmetry Optimizer)
+Szimulált hűtés alapú optimalizáló, amely minimalizálja az NSIR gráf „energiáját". Szimmetrikus mintákat és relációs konzisztenciát keres a tudásbázison belül.
+
+### EdgeQuality
+Egy enum, amely meghatározza az NSIR gráfban lévő kapcsolat kvantum/topológiai állapotát:
+*   `superposition`: Kezdeti méretlen állapot.
+*   `entangled`: Nagy korrelációjú függőség.
+*   `coherent`: Stabil, fázis-zárolt kapcsolat.
+*   `collapsed`: Mért/klasszikus állapot.
+*   `fractal`: Önhasonló ismétlődő minta.
+
+### ThoughtLevel
+Meghatározza a `ReasoningOrchestrator` hatókörét. A fázisok `local` (csomópont-specifikus) szintről `global` (részgráf) szintre, majd `meta` (strukturális/absztrakt) következtetési szintre haladnak.
+
+---
+
+## 3. Indexelés és tokenizálás
+
+### MGT (Morpheme-Guided Tokenizer)
+Hibrid tokenizáló, amely morfológiai dekompozíciót (előtag, gyök, utótag) alkalmaz a tisztán statisztikai BPE helyett. Támogatja az angolt és a magyart, és közvetlenül integrálódik az SSI-val.
+
+### SSI (Structured Sequence Index)
+64-vödör hash-fa, amelyet $O(\log N)$ szekvenciaszegmens-visszakereséshez használnak. Merkle-szerű hashelést (`refreshHash`) alkalmaz az integritás fenntartásához, és ütközési láncokat támogat az átfedő hash-ekhez.
+
+---
+
+## 4. Hardver és gyorsítási primitívek
+
+### FractalLPU (Logical Processing Unit)
+Hardvertudatos leképezési rendszer, amely a számítást `FractalTile` objektumok négyfájába szervezi. Az NSIR gráfcsomópontokat specifikus `ComputeUnit` helyekre képezi le hash-ük alapján az adatlokalitás biztosítása érdekében.
+
+### Futhark kernelek
+A magas szintű GPU nyelv, amelyet az RSF primitívek implementálásához használnak. Az `rsf_scatter` kernel valósítja meg a pillangó-keverést, míg az `rsf_flow` kezeli az affin csatolást az eszközön.
+
+---
+
+## 5. Rendszerkonstansok és hibák
+
+| Konstans / Hiba | Érték / Jelentés |
+| :--- | :--- |
+| `JAIDE_SUCCESS` | `0` |
+| `BLOCK_ID_SIZE` | `16` |
+| `bucket_width` | `6` (64 vödör) |
+| `MemoryBlockState` | `free`, `allocated`, `entangled`, `migrating` |
+| `EdgeQuality` | `superposition`, `entangled`, `coherent`, `collapsed`, `fractal` |
